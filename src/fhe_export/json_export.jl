@@ -144,8 +144,9 @@ its bias is left unchanged. This keeps the network function exactly the same
 and reduces the maximum absolute Chebyshev coefficient to `1 / factor`.
 
 The input layers must be topologically sorted. Currently, every Chebyshev
-layer must have exactly one consumer, which must be an `ONNXLinear` with a
-single input.
+layer must have exactly one consumer. The consumer may be an `ONNXLinear` or
+`ONNXConv`; reshape/flatten layers are transparently skipped to find the first
+weight layer, which must have a single input.
 
 args:
 - layers - list of layers in the network, must be topologically sorted.
@@ -205,49 +206,55 @@ function rescale_weights(
             layer.output_ids
         )
 
-        output_id = only(layer.output_ids)
-        successor_ids = get(consumers, output_id, Int[])
-        length(successor_ids) == 1 || error(
-            "Expected exactly one consumer for Chebyshev layer $(layer.layer_id) " *
-            "output $output_id, got $successor_ids"
-        )
+        # Find the first consumer that has weights. Reshape/flatten layers are
+        # scale-preserving and can be skipped.
+        consumer_ids = layer.output_ids
+        while true
+            length(consumer_ids) == 1 || error(
+                "Expected exactly one output for layer $(layer.layer_id), " *
+                "got $(consumer_ids)"
+            )
 
-        j = only(successor_ids)
-        successor = layers[j].node
-        successor isa OXP.ONNXLinear || error(
-            "Consumer of Chebyshev layer $(layer.layer_id) is " *
-            "$(typeof(successor)), not ONNXLinear"
-        )
-        length(layers[j].input_ids) == 1 || error(
-            "Consumer layer $(layers[j].layer_id) has multiple inputs; " *
-            "per-input scaling is not implemented"
-        )
+            successor_ids = get(consumers, only(consumer_ids), Int[])
+            length(successor_ids) == 1 || error(
+                "Expected exactly one consumer for Chebyshev layer " *
+                "$(layer.layer_id) output $(only(consumer_ids)), got $successor_ids"
+            )
 
-        weight_scale[j] *= c
+            j = only(successor_ids)
+            successor = layers[j].node
+            length(layers[j].input_ids) == 1 || error(
+                "Consumer layer $(layers[j].layer_id) has multiple inputs; " *
+                "per-input scaling is not implemented"
+            )
+
+            if successor isa OXP.ONNXLinear || successor isa OXP.ONNXConv
+                weight_scale[j] *= c
+                break
+            elseif successor isa OXP.ONNXFlatten || successor isa OXP.ONNXReshape
+                consumer_ids = layers[j].output_ids
+            else
+                error(
+                    "Consumer of Chebyshev layer $(layer.layer_id) is " *
+                    "$(typeof(successor)); expected ONNXLinear, ONNXConv, " *
+                    "ONNXFlatten, or ONNXReshape"
+                )
+            end
+        end
     end
 
-    # Pass 2: scale successor weights only; biases stay unchanged.
+    # Pass 2: scale successor weights only; biases stay unchanged. Modifying
+    # the weight arrays in place preserves all other layer attributes (e.g.
+    # transpose, activation, convolution parameters).
     for (i, layer) in enumerate(layers)
-        layer.node isa OXP.ONNXLinear || continue
         weight_scale[i] == 1 && continue
 
-        linear = layer.node
-        bias = linear.dense.bias === false ? false : copy(linear.dense.bias)
-
-        layers[i] = VeryDiff.Definitions.OnnxLayer(
-            layer.layer_index,
-            layer.layer_id,
-            OXP.ONNXLinear(
-                linear.inputs,
-                linear.outputs,
-                linear.name,
-                weight_scale[i] .* linear.dense.weight,
-                bias;
-                transpose=linear.transpose
-            ),
-            layer.input_ids,
-            layer.output_ids
-        )
+        node = layer.node
+        if node isa OXP.ONNXLinear
+            node.dense.weight .*= weight_scale[i]
+        elseif node isa OXP.ONNXConv
+            node.conv.weight .*= weight_scale[i]
+        end
     end
 
     return layers
