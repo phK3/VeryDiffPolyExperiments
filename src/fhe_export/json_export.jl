@@ -131,8 +131,136 @@ function merge_normalization_into_dense(layers::Vector{VeryDiff.Definitions.Onnx
 end
 
 
-function export2json(net::OnnxNet{LayerIdT,NShapeIn,NShapeOut}, outfile) where {LayerIdT,NShapeIn,NShapeOut}
+"""
+    rescale_weights(layers; factor=10)
+
+Moves magnitude out of the Chebyshev coefficients and into the weights of the
+following linear layers.
+
+For each Chebyshev layer with `m = maximum(abs, coeffs)`, all coefficients are
+divided by `c = factor * m`, i.e. the polynomial layer now computes `p(x) / c`.
+The weight matrix of every consumer linear layer is multiplied by `c`, while
+its bias is left unchanged. This keeps the network function exactly the same
+and reduces the maximum absolute Chebyshev coefficient to `1 / factor`.
+
+The input layers must be topologically sorted. Currently, every Chebyshev
+layer must have exactly one consumer, which must be an `ONNXLinear` with a
+single input.
+
+args:
+- layers - list of layers in the network, must be topologically sorted.
+- factor - desired reduction factor for the largest coefficient.
+
+returns:
+- new list of layers with rescaled Chebyshev coefficients and successor
+  weights.
+"""
+function rescale_weights(
+    layers_in::Vector{VeryDiff.Definitions.OnnxLayer{S}};
+    factor::Real=10
+) where {S}
+    factor > 0 || throw(ArgumentError("factor must be positive, got $factor"))
+
+    layers = deepcopy(layers_in)
+    n = length(layers)
+
+    # maps an input id to the layers that consume it
+    consumers = Dict{Int, Vector{Int}}()
+    for (i, layer) in enumerate(layers)
+        for input_id in layer.input_ids
+            push!(get!(consumers, input_id, Int[]), i)
+        end
+    end
+
+    # accumulated multiplicative factor for each layer's weight matrix
+    weight_scale = ones(Float64, n)
+
+    # Pass 1: divide Chebyshev coefficients and collect successor scales.
+    for (i, layer) in enumerate(layers)
+        layer.node isa VeryDiff.ONNXChebyshevPoly || continue
+
+        poly = layer.node
+        max_abs_coeff = maximum(abs, poly.coeffs)
+
+        if !isfinite(max_abs_coeff) || max_abs_coeff <= 0
+            @warn "Skipping Chebyshev layer $(layer.layer_id): maximum absolute coefficient is $max_abs_coeff"
+            continue
+        end
+
+        c = factor * max_abs_coeff
+
+        layers[i] = VeryDiff.Definitions.OnnxLayer(
+            layer.layer_index,
+            layer.layer_id,
+            VeryDiff.ONNXChebyshevPoly(
+                poly.inputs,
+                poly.outputs,
+                poly.name,
+                poly.coeffs ./ c,
+                poly.l,
+                poly.u,
+                poly.ϵ
+            ),
+            layer.input_ids,
+            layer.output_ids
+        )
+
+        output_id = only(layer.output_ids)
+        successor_ids = get(consumers, output_id, Int[])
+        length(successor_ids) == 1 || error(
+            "Expected exactly one consumer for Chebyshev layer $(layer.layer_id) " *
+            "output $output_id, got $successor_ids"
+        )
+
+        j = only(successor_ids)
+        successor = layers[j].node
+        successor isa OXP.ONNXLinear || error(
+            "Consumer of Chebyshev layer $(layer.layer_id) is " *
+            "$(typeof(successor)), not ONNXLinear"
+        )
+        length(layers[j].input_ids) == 1 || error(
+            "Consumer layer $(layers[j].layer_id) has multiple inputs; " *
+            "per-input scaling is not implemented"
+        )
+
+        weight_scale[j] *= c
+    end
+
+    # Pass 2: scale successor weights only; biases stay unchanged.
+    for (i, layer) in enumerate(layers)
+        layer.node isa OXP.ONNXLinear || continue
+        weight_scale[i] == 1 && continue
+
+        linear = layer.node
+        bias = linear.dense.bias === false ? false : copy(linear.dense.bias)
+
+        layers[i] = VeryDiff.Definitions.OnnxLayer(
+            layer.layer_index,
+            layer.layer_id,
+            OXP.ONNXLinear(
+                linear.inputs,
+                linear.outputs,
+                linear.name,
+                weight_scale[i] .* linear.dense.weight,
+                bias;
+                transpose=linear.transpose
+            ),
+            layer.input_ids,
+            layer.output_ids
+        )
+    end
+
+    return layers
+end
+
+
+function export2json(net::OnnxNet{LayerIdT,NShapeIn,NShapeOut}, outfile; rescale::Bool=false, rescale_factor::Real=10) where {LayerIdT,NShapeIn,NShapeOut}
     layers, _ = VeryDiff.Definitions.sort_network(net)
+
+    if rescale
+        layers = rescale_weights(layers; factor=rescale_factor)
+    end
+    
     layers = merge_normalization_into_dense(layers)
     list_of_tuples = convert_to_list_of_tuples(layers)
     s = sprint(JSON3.pretty, list_of_tuples)
